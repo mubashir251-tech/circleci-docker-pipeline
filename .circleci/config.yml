@@ -188,6 +188,121 @@ jobs:
 
             docker logout
 
+  deploy-staging:
+    docker:
+      - image: cimg/base:stable
+    working_directory: ~/project
+    steps:
+      - checkout
+
+      - setup_remote_docker
+
+      - run:
+          name: Deploy image to staging environment
+          command: |
+            RESULT="failed"
+            IMAGE="$DOCKER_USERNAME/pipeline-app:$CIRCLE_SHA1"
+
+            echo "Pulling image: $IMAGE"
+
+            if echo "$DOCKER_PASSWORD" | docker login \
+              --username "$DOCKER_USERNAME" \
+              --password-stdin; then
+
+              if docker pull "$IMAGE"; then
+                if docker run -d --name staging-app "$IMAGE"; then
+
+                  echo "Waiting for container health..."
+
+                  for i in $(seq 1 20); do
+                    STATUS=$(docker inspect \
+                      --format '{{.State.Health.Status}}' staging-app)
+
+                    echo "Health: $STATUS"
+
+                    if [ "$STATUS" = "healthy" ]; then
+                      break
+                    fi
+
+                    RUNNING=$(docker inspect \
+                      --format '{{.State.Running}}' staging-app)
+
+                    if [ "$RUNNING" != "true" ]; then
+                      break
+                    fi
+
+                    sleep 2
+                  done
+
+                  if [ "$STATUS" = "healthy" ]; then
+                    if docker exec staging-app node -e '
+                      const http = require("node:http");
+
+                      http.get("http://127.0.0.1:3000/health", res => {
+                        let body = "";
+
+                        res.on("data", chunk => body += chunk);
+
+                        res.on("end", () => {
+                          console.log("HTTP:", res.statusCode);
+                          console.log("Response:", body);
+
+                          try {
+                            if (res.statusCode !== 200 ||
+                                JSON.parse(body).status !== "healthy") {
+                              process.exit(1);
+                            }
+                            console.log("Staging deployment verified");
+                          } catch (error) {
+                            console.error(error);
+                            process.exit(1);
+                          }
+                        });
+                      }).on("error", err => {
+                        console.error(err);
+                        process.exit(1);
+                      });
+                    '; then
+                      RESULT="passed"
+                    fi
+                  fi
+
+                  docker rm -f staging-app || true
+                fi
+              fi
+
+              docker logout || true
+            fi
+
+            echo "Deployment result: $RESULT"
+
+            TIMESTAMP=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+            printf '{\n  "image": "%s",\n  "pipeline_number": "%s",\n  "commit": "%s",\n  "timestamp": "%s",\n  "environment": "staging",\n  "result": "%s"\n}\n' \
+              "$IMAGE" \
+              "$CIRCLE_BUILD_NUM" \
+              "$CIRCLE_SHA1" \
+              "$TIMESTAMP" \
+              "$RESULT" > deployment-manifest.json
+
+            cat deployment-manifest.json
+
+      - store_artifacts:
+          path: deployment-manifest.json
+          destination: deployment/deployment-manifest.json
+
+      - run:
+          name: Enforce staging deployment result
+          command: |
+            RESULT=$(grep -o '"result": "[^"]*"' deployment-manifest.json | cut -d '"' -f 4)
+
+            if [ "$RESULT" != "passed" ]; then
+              echo "Staging deployment failed"
+              exit 1
+            fi
+
+            echo "Staging deployment successful"
+
 workflows:
   version: 2
   build-test-publish:
@@ -197,6 +312,12 @@ workflows:
       - build-and-push:
           requires:
             - test
+          filters:
+            branches:
+              only: main
+      - deploy-staging:
+          requires:
+            - build-and-push
           filters:
             branches:
               only: main
