@@ -1,0 +1,10 @@
+node_modules
+npm-debug.log
+.git
+.github
+.circleci
+coverage
+trivy-report.json
+deployment-manifest.json
+.env
+.env.*
