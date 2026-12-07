@@ -1,0 +1,89 @@
+version: 2.1
+
+jobs:
+  test:
+    docker:
+      - image: cimg/node:18.20
+    working_directory: ~/project
+    steps:
+      - checkout
+
+      - restore_cache:
+          keys:
+            - npm-deps-v1-{{ checksum "package-lock.json" }}
+            - npm-deps-v1-
+
+      - run:
+          name: Install dependencies
+          command: npm ci
+
+      - save_cache:
+          key: npm-deps-v1-{{ checksum "package-lock.json" }}
+          paths:
+            - ~/.npm
+
+      - run:
+          name: Run unit tests
+          command: npm test
+
+  build-and-push:
+    docker:
+      - image: cimg/base:stable
+    working_directory: ~/project
+    steps:
+      - checkout
+
+      - setup_remote_docker
+
+      - run:
+          name: Build Docker image
+          command: |
+            docker build \
+              -t pipeline-app:$CIRCLE_SHA1 \
+              -t pipeline-app:$CIRCLE_BRANCH .
+
+      - run:
+          name: Run container smoke test
+          command: |
+            docker run -d --name smoke-test \
+              -p 3000:3000 pipeline-app:$CIRCLE_SHA1
+
+            for i in $(seq 1 15); do
+              if curl -fsS http://localhost:3000/health; then
+                break
+              fi
+              sleep 2
+            done
+
+            curl -fsS http://localhost:3000/health
+
+      - run:
+          name: Login to Docker Hub and push images
+          command: |
+            echo "$DOCKER_PASSWORD" | docker login \
+              --username "$DOCKER_USERNAME" \
+              --password-stdin
+
+            docker tag pipeline-app:$CIRCLE_SHA1 \
+              "$DOCKER_USERNAME/pipeline-app:$CIRCLE_SHA1"
+
+            docker tag pipeline-app:$CIRCLE_SHA1 \
+              "$DOCKER_USERNAME/pipeline-app:$CIRCLE_BRANCH"
+
+            docker push "$DOCKER_USERNAME/pipeline-app:$CIRCLE_SHA1"
+            docker push "$DOCKER_USERNAME/pipeline-app:$CIRCLE_BRANCH"
+
+            docker logout
+
+workflows:
+  version: 2
+  build-test-publish:
+    jobs:
+      - test
+
+      - build-and-push:
+          requires:
+            - test
+          filters:
+            branches:
+              only: main
