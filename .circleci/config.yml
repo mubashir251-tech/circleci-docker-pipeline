@@ -34,6 +34,17 @@ jobs:
       - checkout
 
       - setup_remote_docker
+      - run:
+          name: Install Trivy and jq
+          command: |
+            sudo apt-get update
+            sudo apt-get install -y jq
+
+            curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh \
+              | sudo sh -s -- -b /usr/local/bin
+
+            trivy --version
+            jq --version
 
       - run:
           name: Build Docker image
@@ -101,6 +112,64 @@ jobs:
                 process.exit(1);
               });
             '
+      - run:
+          name: Scan Docker image with Trivy
+          command: |
+            set +e
+
+            trivy image \
+              --scanners vuln \
+              --severity HIGH,CRITICAL \
+              --format json \
+              --output trivy-report.json \
+              --exit-code 0 \
+              pipeline-app:$CIRCLE_SHA1
+
+            SCAN_EXIT=$?
+            set -e
+
+            if [ "$SCAN_EXIT" -ne 0 ] || [ ! -s trivy-report.json ]; then
+              echo '{"error":"Trivy scan failed"}' > trivy-report.json
+              echo "scan-error" > .trivy-scan-status
+              exit 0
+            fi
+
+            CRITICAL_COUNT=$(jq \
+              '[.Results[]?.Vulnerabilities[]? | select(.Severity=="CRITICAL")] | length' \
+              trivy-report.json)
+
+            HIGH_COUNT=$(jq \
+              '[.Results[]?.Vulnerabilities[]? | select(.Severity=="HIGH")] | length' \
+              trivy-report.json)
+
+            echo "CRITICAL vulnerabilities: $CRITICAL_COUNT"
+            echo "HIGH vulnerabilities: $HIGH_COUNT"
+
+            if [ "$HIGH_COUNT" -gt 0 ]; then
+              echo "WARNING: HIGH vulnerabilities detected"
+            fi
+
+            if [ "$CRITICAL_COUNT" -gt 0 ]; then
+              echo "critical" > .trivy-scan-status
+            else
+              echo "passed" > .trivy-scan-status
+            fi
+
+      - store_artifacts:
+          path: trivy-report.json
+          destination: security/trivy-report.json
+
+      - run:
+          name: Enforce vulnerability policy
+          command: |
+            STATUS=$(cat .trivy-scan-status)
+
+            if [ "$STATUS" != "passed" ]; then
+              echo "Security gate failed: $STATUS"
+              exit 1
+            fi
+
+            echo "Security gate passed"
       - run:
           name: Login to Docker Hub and push images
           command: |
